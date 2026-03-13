@@ -1,4 +1,4 @@
-use std::{env, net::SocketAddr, path::PathBuf};
+use std::{collections::BTreeMap, env, net::SocketAddr, path::PathBuf};
 
 use axum::{
     Json, Router,
@@ -8,8 +8,9 @@ use axum::{
     routing::get,
 };
 use reqwest::Client;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tower_http::{
     services::{ServeDir, ServeFile},
     trace::TraceLayer,
@@ -30,13 +31,90 @@ struct AppError {
     message: String,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CacheOrdersResponse {
+    #[serde(default)]
+    orders: Vec<CacheOrder>,
+    #[serde(default)]
+    next_cursor: Option<CacheCursor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CacheCursor {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CacheOrder {
+    #[serde(default)]
+    permit: Option<CachePermit>,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    signature: Option<String>,
+    #[serde(default)]
+    outputs: Vec<CacheOutput>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CachePermit {
+    #[serde(default)]
+    permitted: Vec<TokenPermission>,
+    #[serde(default)]
+    nonce: Option<String>,
+    #[serde(default)]
+    deadline: Option<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TokenPermission {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    amount: Option<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CacheOutput {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    amount: Option<String>,
+    #[serde(default)]
+    recipient: Option<String>,
+    #[serde(default)]
+    chain_id: Option<u32>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OrdersResponse {
     count: usize,
     fetched_at: String,
     source: String,
-    orders: Vec<Value>,
+    next_cursor: Option<CacheCursor>,
+    orders: Vec<CacheOrder>,
 }
 
 #[derive(Serialize)]
@@ -102,22 +180,20 @@ async fn get_orders(State(state): State<AppState>) -> Result<Json<OrdersResponse
         });
     }
 
-    let body = response.json::<Value>().await.map_err(|error| AppError {
-        status: StatusCode::BAD_GATEWAY,
-        message: format!("upstream orders cache returned invalid JSON: {error}"),
-    })?;
-
-    let orders = body
-        .get("orders")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let body = response
+        .json::<CacheOrdersResponse>()
+        .await
+        .map_err(|error| AppError {
+            status: StatusCode::BAD_GATEWAY,
+            message: format!("upstream orders cache returned invalid JSON: {error}"),
+        })?;
 
     Ok(Json(OrdersResponse {
-        count: orders.len(),
-        fetched_at: chrono_like_now(),
+        count: body.orders.len(),
+        fetched_at: now_rfc3339()?,
         source: state.upstream_orders_url,
-        orders,
+        next_cursor: body.next_cursor,
+        orders: body.orders,
     }))
 }
 
@@ -127,12 +203,11 @@ fn dist_dir() -> PathBuf {
         .join("dist")
 }
 
-fn chrono_like_now() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-
-    format!("{}", duration.as_secs())
+fn now_rfc3339() -> Result<String, AppError> {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .map_err(|error| AppError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("failed to format server timestamp: {error}"),
+        })
 }

@@ -1,20 +1,4 @@
-const KNOWN_CHAIN_LABELS = new Map<number, string>([
-  [1, "Ethereum"],
-  [88888, "Parmigiana Rollup"],
-  [3151908, "Parmigiana Host"],
-  [17000, "Holesky"],
-  [17001, "Signet Host"],
-]);
-
-const KNOWN_TOKEN_LABELS = new Map<string, string>([
-  ["0x0000000000000000007369676e65742d77657468", "WETH"],
-  ["0x0000000000000000007369676e65742d77627463", "WBTC"],
-  ["0x0000000000000000007369676e65742d77757364", "WUSD"],
-  ["0xd1278f17e86071f1e658b656084c65b7fd3c90ef", "WETH"],
-  ["0xfb29f7d7a4ce607d6038d44150315e5f69bea08a", "WBTC"],
-  ["0x65fb255585458de1f9a246b476aa8d5c5516f6fd", "USDC"],
-  ["0xb9df1b911b6cf6935b2a918ba03df2372e94e267", "USDT"],
-]);
+import { getChainMetadata, getTokenMetadata } from "./metadata";
 
 export function shortenHex(value: string | null, start = 6, end = 4): string {
   if (!value) {
@@ -37,7 +21,7 @@ export function formatChainLabel(chainId: number | null): string {
     return "Unknown chain";
   }
 
-  return KNOWN_CHAIN_LABELS.get(chainId) ?? `Chain ${chainId}`;
+  return getChainMetadata(chainId)?.label ?? `Chain ${chainId}`;
 }
 
 export function formatTokenLabel(token: string | null): string {
@@ -45,8 +29,7 @@ export function formatTokenLabel(token: string | null): string {
     return "Unknown asset";
   }
 
-  const lower = token.toLowerCase();
-  return KNOWN_TOKEN_LABELS.get(lower) ?? shortenHex(lower, 4, 4);
+  return getTokenMetadata(token)?.symbol ?? shortenHex(token.toLowerCase(), 4, 4);
 }
 
 export function parseBigIntValue(value: string | null | undefined): bigint {
@@ -55,10 +38,6 @@ export function parseBigIntValue(value: string | null | undefined): bigint {
   }
 
   try {
-    if (value.startsWith("0x") || value.startsWith("0X")) {
-      return BigInt(value);
-    }
-
     return BigInt(value);
   } catch {
     return 0n;
@@ -87,24 +66,35 @@ export function formatBigIntCompact(value: bigint): string {
   return `${negative ? "-" : ""}${input}`;
 }
 
-export function formatTimestamp(value: string | null): string {
+export function toEpochMs(value: string | null): number | null {
   if (!value) {
-    return "Unknown";
+    return null;
   }
 
-  let numeric: number | null = null;
   const asBigInt = parseBigIntValue(value);
 
   if (asBigInt > 0n) {
-    numeric = Number(asBigInt <= 10_000_000_000n ? asBigInt * 1000n : asBigInt);
-  } else {
-    const parsed = Date.parse(value);
-    if (!Number.isNaN(parsed)) {
-      numeric = parsed;
-    }
+    const normalized = asBigInt <= 10_000_000_000n ? asBigInt * 1000n : asBigInt;
+    const numeric = Number(normalized);
+    return Number.isFinite(numeric) ? numeric : null;
   }
 
-  if (!numeric) {
+  const parsed = Date.parse(value);
+  if (!Number.isNaN(parsed)) {
+    return parsed;
+  }
+
+  return null;
+}
+
+export function formatTimestamp(value: string | null): string {
+  const numeric = toEpochMs(value);
+
+  if (numeric === null) {
+    if (!value) {
+      return "Unknown";
+    }
+
     return value;
   }
 
@@ -135,21 +125,12 @@ export function formatRelative(seconds: number): string {
 }
 
 export function secondsUntil(deadline: string | null): number | null {
-  if (!deadline) {
+  const epochMs = toEpochMs(deadline);
+  if (epochMs === null) {
     return null;
   }
 
-  const raw = parseBigIntValue(deadline);
-  if (raw <= 0n) {
-    return null;
-  }
-
-  const epochSeconds = Number(raw <= 10_000_000_000n ? raw : raw / 1000n);
-  if (!Number.isFinite(epochSeconds)) {
-    return null;
-  }
-
-  return epochSeconds - Math.floor(Date.now() / 1000);
+  return Math.floor(epochMs / 1000) - Math.floor(Date.now() / 1000);
 }
 
 export function formatDeadlineWindow(deadline: string | null): string {
@@ -164,4 +145,52 @@ export function formatDeadlineWindow(deadline: string | null): string {
   }
 
   return `${formatRelative(seconds)} left`;
+}
+
+export function scaleAmountToScore(raw: bigint, decimals: number, scoreDecimals = 6): bigint {
+  const power = 10n ** BigInt(Math.max(decimals - scoreDecimals, 0));
+  if (decimals >= scoreDecimals) {
+    return raw / power;
+  }
+
+  return raw * 10n ** BigInt(scoreDecimals - decimals);
+}
+
+export function formatTokenAmount(rawValue: string | null, token: string | null): string {
+  const raw = parseBigIntValue(rawValue);
+  const decimals = getTokenMetadata(token)?.decimals ?? 0;
+  const symbol = formatTokenLabel(token);
+
+  if (raw === 0n) {
+    return `0 ${symbol}`;
+  }
+
+  const divisor = 10n ** BigInt(decimals);
+  const whole = decimals === 0 ? raw : raw / divisor;
+  const fraction = decimals === 0 ? 0n : raw % divisor;
+  const fractionText =
+    decimals === 0
+      ? ""
+      : fraction
+          .toString()
+          .padStart(decimals, "0")
+          .replace(/0+$/, "")
+          .slice(0, 6);
+
+  return fractionText.length > 0 ? `${whole}.${fractionText} ${symbol}` : `${whole} ${symbol}`;
+}
+
+export function formatPercent(value: number): string {
+  return new Intl.NumberFormat(undefined, {
+    style: "percent",
+    maximumFractionDigits: 0,
+  }).format(value);
+}
+
+export function formatCsvCell(value: string): string {
+  if (/[",\n]/.test(value)) {
+    return `"${value.replaceAll('"', '""')}"`;
+  }
+
+  return value;
 }

@@ -1,10 +1,49 @@
-export type RawOrder = Record<string, unknown>;
+export type ApiCursor = {
+  id?: string | null;
+  [key: string]: unknown;
+};
 
-export type RawOrderOutput = {
+export type ApiTokenPermission = {
+  token?: string | null;
+  amount?: string | null;
+  [key: string]: unknown;
+};
+
+export type ApiPermit = {
+  permitted?: ApiTokenPermission[];
+  nonce?: string | null;
+  deadline?: string | null;
+  [key: string]: unknown;
+};
+
+export type ApiOrderOutput = {
+  token?: string | null;
+  amount?: string | null;
+  recipient?: string | null;
+  chainId?: number | null;
+  [key: string]: unknown;
+};
+
+export type ApiOrder = {
+  permit?: ApiPermit | null;
+  owner?: string | null;
+  signature?: string | null;
+  outputs?: ApiOrderOutput[];
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  [key: string]: unknown;
+};
+
+export type NormalizedOrderOutput = {
   token: string | null;
+  tokenLabel: string;
   amount: string | null;
+  amountRaw: bigint;
+  amountNormalizedScore: bigint;
+  amountDisplay: string;
   recipient: string | null;
   chainId: number | null;
+  chainLabel: string;
 };
 
 export type NormalizedOrder = {
@@ -13,8 +52,9 @@ export type NormalizedOrder = {
   signature: string | null;
   nonce: string | null;
   deadline: string | null;
+  deadlineEpochMs: number | null;
   status: "live" | "expired" | "unknown";
-  outputs: RawOrderOutput[];
+  outputs: NormalizedOrderOutput[];
   permitted: Array<{ token: string | null; amount: string | null }>;
   destinationChains: number[];
   destinationTokens: string[];
@@ -23,14 +63,17 @@ export type NormalizedOrder = {
   updatedAt: string | null;
   outputCount: number;
   requestedAmountScore: bigint;
-  raw: RawOrder;
+  requestedAmountDisplay: string;
+  searchIndex: string;
+  raw: ApiOrder;
 };
 
 export type OrdersApiResponse = {
   count: number;
   fetchedAt: string;
   source: string;
-  orders: RawOrder[];
+  nextCursor: ApiCursor | null;
+  orders: ApiOrder[];
 };
 
 export type OrderBucket = {
@@ -42,4 +85,6 @@ export type OrderBucket = {
   orderCount: number;
   ownerCount: number;
   cumulativeRequested: bigint;
+  cumulativeRequestedScore: bigint;
+  cumulativeRequestedDisplay: string;
 };

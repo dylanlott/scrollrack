@@ -1,6 +1,4 @@
 import type { OrderBucket } from "../types";
-import { formatBigIntCompact } from "../lib/format";
-
 type OrderbookDepthChartProps = {
   buckets: OrderBucket[];
 };
@@ -28,10 +26,9 @@ export function OrderbookDepthChart({ buckets }: OrderbookDepthChartProps) {
   }
 
   const visibleBuckets = buckets.slice(0, 8);
-  const max = visibleBuckets.reduce(
-    (currentMax, bucket) => (bucket.cumulativeRequested > currentMax ? bucket.cumulativeRequested : currentMax),
-    1n,
-  );
+  const max = visibleBuckets.reduce((currentMax, bucket) => {
+    return bucket.cumulativeRequestedScore > currentMax ? bucket.cumulativeRequestedScore : currentMax;
+  }, 1n);
 
   const width = 760;
   const height = 260;
@@ -43,7 +40,7 @@ export function OrderbookDepthChart({ buckets }: OrderbookDepthChartProps) {
   const points = visibleBuckets
     .map((bucket, index) => {
       const x = chartPadding + step * index + step / 2;
-      const ratio = Number((bucket.cumulativeRequested * 1000n) / max) / 1000;
+      const ratio = Number((bucket.cumulativeRequestedScore * 1000n) / max) / 1000;
       const y = chartPadding + chartHeight - chartHeight * Math.max(ratio, 0.04);
       return `${x},${y}`;
     })
@@ -75,7 +72,7 @@ export function OrderbookDepthChart({ buckets }: OrderbookDepthChartProps) {
           })}
 
           {visibleBuckets.map((bucket, index) => {
-            const ratio = Number((bucket.cumulativeRequested * 1000n) / max) / 1000;
+            const ratio = Number((bucket.cumulativeRequestedScore * 1000n) / max) / 1000;
             const barHeight = chartHeight * Math.max(ratio, 0.04);
             const x = chartPadding + step * index + step * 0.16;
             const y = chartPadding + chartHeight - barHeight;
@@ -112,7 +109,7 @@ export function OrderbookDepthChart({ buckets }: OrderbookDepthChartProps) {
                   <span>{bucket.ownerCount} owners</span>
                 </div>
               </div>
-              <div className="bucket-value">{formatBigIntCompact(bucket.cumulativeRequested)}</div>
+              <div className="bucket-value">{bucket.cumulativeRequestedDisplay}</div>
             </div>
           ))}
         </div>

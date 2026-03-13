@@ -1,10 +1,14 @@
-import type { NormalizedOrder, OrderBucket, RawOrder, RawOrderOutput } from "../types";
+import type { ApiOrder, ApiOrderOutput, NormalizedOrder, NormalizedOrderOutput, OrderBucket } from "../types";
 import {
   formatChainLabel,
+  formatTokenAmount,
   formatTokenLabel,
   parseBigIntValue,
+  scaleAmountToScore,
   secondsUntil,
+  toEpochMs,
 } from "./format";
+import { getTokenMetadata } from "./metadata";
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -69,12 +73,8 @@ function firstString(record: Record<string, unknown>, keys: string[]): string | 
   return null;
 }
 
-function parseOutputs(source: Record<string, unknown>): RawOrderOutput[] {
-  const candidates = [
-    source.outputs,
-    asRecord(source.order)?.outputs,
-    asRecord(source.signedOrder)?.outputs,
-  ];
+function parseOutputs(source: Record<string, unknown>): ApiOrderOutput[] {
+  const candidates = [source.outputs, asRecord(source.order)?.outputs, asRecord(source.signedOrder)?.outputs];
 
   for (const candidate of candidates) {
     const outputs = asArray(candidate).map((item) => {
@@ -130,21 +130,46 @@ function deriveStatus(deadline: string | null): "live" | "expired" | "unknown" {
   return seconds < 0 ? "expired" : "live";
 }
 
-export function normalizeOrders(rawOrders: RawOrder[]): NormalizedOrder[] {
+function normalizeOutput(output: ApiOrderOutput): NormalizedOrderOutput {
+  const token = asString(output.token);
+  const amount = asString(output.amount);
+  const amountRaw = parseBigIntValue(amount);
+  const decimals = getTokenMetadata(token)?.decimals ?? 0;
+  const chainId = asNumber(output.chainId);
+
+  return {
+    token,
+    tokenLabel: formatTokenLabel(token),
+    amount,
+    amountRaw,
+    amountNormalizedScore: scaleAmountToScore(amountRaw, decimals),
+    amountDisplay: formatTokenAmount(amount, token),
+    recipient: asString(output.recipient),
+    chainId,
+    chainLabel: formatChainLabel(chainId),
+  };
+}
+
+function summarizeRequested(outputs: NormalizedOrderOutput[]): string {
+  if (outputs.length === 0) {
+    return "No requested outputs";
+  }
+
+  return outputs.map((output) => output.amountDisplay).join(" | ");
+}
+
+export function normalizeOrders(rawOrders: ApiOrder[]): NormalizedOrder[] {
   return rawOrders.map((raw, index) => {
     const permit = parsePermit(raw);
-    const outputs = parseOutputs(raw);
+    const outputs = parseOutputs(raw).map(normalizeOutput);
     const owner = firstString(raw, ["owner", "permit2.owner", "order.owner", "signedOrder.owner"]);
     const signature = firstString(raw, ["signature", "permit2.signature", "order.signature"]);
     const createdAt = firstString(raw, ["createdAt", "insertedAt", "timestamp", "submittedAt"]);
     const updatedAt = firstString(raw, ["updatedAt", "modifiedAt"]);
-    const id =
-      firstString(raw, ["id", "orderId", "hash", "orderHash"]) ??
-      signature ??
-      `${owner ?? "order"}-${index}`;
+    const id = firstString(raw, ["id", "orderId", "hash", "orderHash"]) ?? signature ?? `${owner ?? "order"}-${index}`;
 
     const requestedAmountScore = outputs.reduce((total, output) => {
-      return total + parseBigIntValue(output.amount);
+      return total + output.amountNormalizedScore;
     }, 0n);
 
     const destinationChains = Array.from(
@@ -165,6 +190,7 @@ export function normalizeOrders(rawOrders: RawOrder[]): NormalizedOrder[] {
       signature,
       nonce: permit.nonce,
       deadline: permit.deadline,
+      deadlineEpochMs: toEpochMs(permit.deadline),
       status: deriveStatus(permit.deadline),
       outputs,
       permitted: permit.permitted,
@@ -175,6 +201,8 @@ export function normalizeOrders(rawOrders: RawOrder[]): NormalizedOrder[] {
       updatedAt,
       outputCount: outputs.length,
       requestedAmountScore,
+      requestedAmountDisplay: summarizeRequested(outputs),
+      searchIndex: JSON.stringify(raw).toLowerCase(),
       raw,
     };
   });
@@ -189,6 +217,7 @@ export function buildOrderBuckets(orders: NormalizedOrder[]): OrderBucket[] {
       owners: Set<string>;
       orderIds: Set<string>;
       cumulativeRequested: bigint;
+      cumulativeRequestedScore: bigint;
     }
   >();
 
@@ -201,6 +230,7 @@ export function buildOrderBuckets(orders: NormalizedOrder[]): OrderBucket[] {
         owners: new Set<string>(),
         orderIds: new Set<string>(),
         cumulativeRequested: 0n,
+        cumulativeRequestedScore: 0n,
       };
 
       if (order.owner) {
@@ -208,7 +238,8 @@ export function buildOrderBuckets(orders: NormalizedOrder[]): OrderBucket[] {
       }
 
       existing.orderIds.add(order.id);
-      existing.cumulativeRequested += parseBigIntValue(output.amount);
+      existing.cumulativeRequested += output.amountRaw;
+      existing.cumulativeRequestedScore += output.amountNormalizedScore;
       buckets.set(key, existing);
     }
   }
@@ -223,12 +254,14 @@ export function buildOrderBuckets(orders: NormalizedOrder[]): OrderBucket[] {
       orderCount: bucket.orderIds.size,
       ownerCount: bucket.owners.size,
       cumulativeRequested: bucket.cumulativeRequested,
+      cumulativeRequestedScore: bucket.cumulativeRequestedScore,
+      cumulativeRequestedDisplay: formatTokenAmount(bucket.cumulativeRequested.toString(), bucket.token),
     }))
     .sort((left, right) => {
-      if (left.cumulativeRequested === right.cumulativeRequested) {
+      if (left.cumulativeRequestedScore === right.cumulativeRequestedScore) {
         return right.orderCount - left.orderCount;
       }
 
-      return left.cumulativeRequested > right.cumulativeRequested ? -1 : 1;
+      return left.cumulativeRequestedScore > right.cumulativeRequestedScore ? -1 : 1;
     });
 }

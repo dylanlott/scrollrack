@@ -1,12 +1,11 @@
-import { Fragment, useMemo, useState } from "react";
+import { Fragment, useDeferredValue, useMemo, useState } from "react";
 
 import {
   formatAddress,
-  formatBigIntCompact,
   formatChainLabel,
+  formatCsvCell,
   formatDeadlineWindow,
   formatTimestamp,
-  formatTokenLabel,
   shortenHex,
 } from "../lib/format";
 import type { NormalizedOrder } from "../types";
@@ -16,6 +15,7 @@ type SortDirection = "asc" | "desc";
 
 type OrdersTableProps = {
   orders: NormalizedOrder[];
+  nextCursorId: string | null;
 };
 
 function compareValues(left: NormalizedOrder, right: NormalizedOrder, key: SortKey): number {
@@ -25,7 +25,7 @@ function compareValues(left: NormalizedOrder, right: NormalizedOrder, key: SortK
     case "outputs":
       return left.outputCount - right.outputCount;
     case "deadline":
-      return (left.deadline ?? "").localeCompare(right.deadline ?? "");
+      return (left.deadlineEpochMs ?? Number.MAX_SAFE_INTEGER) - (right.deadlineEpochMs ?? Number.MAX_SAFE_INTEGER);
     case "requested":
       return left.requestedAmountScore === right.requestedAmountScore
         ? 0
@@ -37,14 +37,30 @@ function compareValues(left: NormalizedOrder, right: NormalizedOrder, key: SortK
   }
 }
 
-export function OrdersTable({ orders }: OrdersTableProps) {
+export function OrdersTable({ orders, nextCursorId }: OrdersTableProps) {
   const [sortKey, setSortKey] = useState<SortKey>("requested");
   const [sortDirection, setSortDirection] = useState<SortDirection>("desc");
   const [ownerFilter, setOwnerFilter] = useState("");
   const [tokenFilter, setTokenFilter] = useState("");
   const [recipientFilter, setRecipientFilter] = useState("");
+  const [rawSearchFilter, setRawSearchFilter] = useState("");
   const [chainFilter, setChainFilter] = useState("all");
   const [expandedOrderId, setExpandedOrderId] = useState<string | null>(null);
+  const [visibleColumns, setVisibleColumns] = useState({
+    owner: true,
+    outputs: true,
+    requested: true,
+    destination: true,
+    deadline: true,
+    nonce: true,
+    depth: true,
+    status: true,
+  });
+
+  const deferredOwner = useDeferredValue(ownerFilter);
+  const deferredToken = useDeferredValue(tokenFilter);
+  const deferredRecipient = useDeferredValue(recipientFilter);
+  const deferredRawSearch = useDeferredValue(rawSearchFilter);
 
   const uniqueChains = useMemo(() => {
     const chains = new Set<number>();
@@ -57,9 +73,10 @@ export function OrdersTable({ orders }: OrdersTableProps) {
   }, [orders]);
 
   const filteredOrders = useMemo(() => {
-    const ownerNeedle = ownerFilter.trim().toLowerCase();
-    const tokenNeedle = tokenFilter.trim().toLowerCase();
-    const recipientNeedle = recipientFilter.trim().toLowerCase();
+    const ownerNeedle = deferredOwner.trim().toLowerCase();
+    const tokenNeedle = deferredToken.trim().toLowerCase();
+    const recipientNeedle = deferredRecipient.trim().toLowerCase();
+    const rawNeedle = deferredRawSearch.trim().toLowerCase();
 
     return orders
       .filter((order) => {
@@ -73,7 +90,11 @@ export function OrdersTable({ orders }: OrdersTableProps) {
 
         if (
           tokenNeedle &&
-          !order.destinationTokens.some((token) => (token ?? "").toLowerCase().includes(tokenNeedle))
+          !order.outputs.some(
+            (output) =>
+              output.tokenLabel.toLowerCase().includes(tokenNeedle) ||
+              (output.token ?? "").toLowerCase().includes(tokenNeedle),
+          )
         ) {
           return false;
         }
@@ -85,13 +106,19 @@ export function OrdersTable({ orders }: OrdersTableProps) {
           return false;
         }
 
+        if (rawNeedle && !order.searchIndex.includes(rawNeedle)) {
+          return false;
+        }
+
         return true;
       })
       .sort((left, right) => {
         const comparison = compareValues(left, right, sortKey);
         return sortDirection === "asc" ? comparison : comparison * -1;
       });
-  }, [chainFilter, orders, ownerFilter, recipientFilter, sortDirection, sortKey, tokenFilter]);
+  }, [chainFilter, deferredOwner, deferredRawSearch, deferredRecipient, deferredToken, orders, sortDirection, sortKey]);
+
+  const visibleColumnCount = Object.values(visibleColumns).filter(Boolean).length;
 
   function toggleSort(nextKey: SortKey) {
     if (sortKey === nextKey) {
@@ -103,6 +130,47 @@ export function OrdersTable({ orders }: OrdersTableProps) {
     setSortDirection(nextKey === "owner" ? "asc" : "desc");
   }
 
+  function toggleColumn(column: keyof typeof visibleColumns) {
+    setVisibleColumns((current) => ({
+      ...current,
+      [column]: !current[column],
+    }));
+  }
+
+  function exportCsv() {
+    const rows = [
+      [
+        "owner",
+        "signature",
+        "outputs",
+        "requested",
+        "destinationChains",
+        "deadline",
+        "nonce",
+        "status",
+      ],
+      ...filteredOrders.map((order) => [
+        order.owner ?? "",
+        order.signature ?? "",
+        String(order.outputCount),
+        order.requestedAmountDisplay,
+        order.destinationChains.map((chainId) => formatChainLabel(chainId)).join(" | "),
+        order.deadline ?? "",
+        order.nonce ?? "",
+        order.status,
+      ]),
+    ];
+
+    const csv = rows.map((row) => row.map((cell) => formatCsvCell(cell)).join(",")).join("\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "scroll-rack-orders.csv";
+    anchor.click();
+    URL.revokeObjectURL(url);
+  }
+
   return (
     <section className="table-section">
       <div className="section-header">
@@ -110,7 +178,12 @@ export function OrdersTable({ orders }: OrdersTableProps) {
           <p className="eyebrow">Detailed Orderbook</p>
           <h2>Sortable cache view</h2>
         </div>
-        <div className="table-count">{filteredOrders.length} visible</div>
+        <div className="table-actions">
+          <div className="table-count">{filteredOrders.length} visible</div>
+          <button className="table-action-button" type="button" onClick={exportCsv}>
+            Export CSV
+          </button>
+        </div>
       </div>
 
       <div className="filters">
@@ -131,6 +204,14 @@ export function OrdersTable({ orders }: OrdersTableProps) {
           />
         </label>
         <label>
+          <span>Raw search</span>
+          <input
+            value={rawSearchFilter}
+            onChange={(event) => setRawSearchFilter(event.target.value)}
+            placeholder="signature, nonce, JSON field…"
+          />
+        </label>
+        <label>
           <span>Chain</span>
           <select value={chainFilter} onChange={(event) => setChainFilter(event.target.value)}>
             <option value="all">All chains</option>
@@ -143,38 +224,67 @@ export function OrdersTable({ orders }: OrdersTableProps) {
         </label>
       </div>
 
+      <div className="table-toolbar">
+        <details className="column-picker">
+          <summary>Visible columns</summary>
+          <div className="column-picker-grid">
+            {Object.entries(visibleColumns).map(([column, enabled]) => (
+              <label key={column} className="column-toggle">
+                <input
+                  checked={enabled}
+                  onChange={() => toggleColumn(column as keyof typeof visibleColumns)}
+                  type="checkbox"
+                />
+                <span>{column}</span>
+              </label>
+            ))}
+          </div>
+        </details>
+        {nextCursorId ? <div className="cursor-pill">Next cursor: {shortenHex(nextCursorId, 6, 6)}</div> : null}
+      </div>
+
       <div className="table-shell">
         <table className="orders-table">
           <thead>
             <tr>
-              <th>
-                <button type="button" onClick={() => toggleSort("owner")}>
-                  Owner
-                </button>
-              </th>
-              <th>
-                <button type="button" onClick={() => toggleSort("outputs")}>
-                  Outputs
-                </button>
-              </th>
-              <th>Requested Assets</th>
-              <th>Destination</th>
-              <th>
-                <button type="button" onClick={() => toggleSort("deadline")}>
-                  Deadline
-                </button>
-              </th>
-              <th>Nonce</th>
-              <th>
-                <button type="button" onClick={() => toggleSort("requested")}>
-                  Depth
-                </button>
-              </th>
-              <th>
-                <button type="button" onClick={() => toggleSort("status")}>
-                  Status
-                </button>
-              </th>
+              {visibleColumns.owner ? (
+                <th>
+                  <button type="button" onClick={() => toggleSort("owner")}>
+                    Owner
+                  </button>
+                </th>
+              ) : null}
+              {visibleColumns.outputs ? (
+                <th>
+                  <button type="button" onClick={() => toggleSort("outputs")}>
+                    Outputs
+                  </button>
+                </th>
+              ) : null}
+              {visibleColumns.requested ? <th>Requested Assets</th> : null}
+              {visibleColumns.destination ? <th>Destination</th> : null}
+              {visibleColumns.deadline ? (
+                <th>
+                  <button type="button" onClick={() => toggleSort("deadline")}>
+                    Deadline
+                  </button>
+                </th>
+              ) : null}
+              {visibleColumns.nonce ? <th>Nonce</th> : null}
+              {visibleColumns.depth ? (
+                <th>
+                  <button type="button" onClick={() => toggleSort("requested")}>
+                    Depth
+                  </button>
+                </th>
+              ) : null}
+              {visibleColumns.status ? (
+                <th>
+                  <button type="button" onClick={() => toggleSort("status")}>
+                    Status
+                  </button>
+                </th>
+              ) : null}
             </tr>
           </thead>
           <tbody>
@@ -183,53 +293,62 @@ export function OrdersTable({ orders }: OrdersTableProps) {
 
               return (
                 <Fragment key={order.id}>
-                  <tr
-                    className="table-row"
-                    onClick={() => setExpandedOrderId(expanded ? null : order.id)}
-                  >
-                    <td>
-                      <div className="owner-cell">
-                        <div>{formatAddress(order.owner)}</div>
-                        <span>{shortenHex(order.signature, 5, 4)}</span>
-                      </div>
-                    </td>
-                    <td>{order.outputCount}</td>
-                    <td>
-                      <div className="asset-pill-list">
-                        {order.outputs.length === 0 ? (
-                          <span className="asset-pill muted">No outputs</span>
-                        ) : (
-                          order.outputs.slice(0, 3).map((output, index) => (
-                            <span className="asset-pill" key={`${order.id}-asset-${index}`}>
-                              {formatTokenLabel(output.token)} {formatBigIntCompact(BigInt(output.amount ?? "0"))}
-                            </span>
-                          ))
-                        )}
-                        {order.outputs.length > 3 ? <span className="asset-pill muted">+{order.outputs.length - 3}</span> : null}
-                      </div>
-                    </td>
-                    <td>
-                      <div className="destination-list">
-                        {order.destinationChains.length === 0
-                          ? "Unknown"
-                          : order.destinationChains.map((chainId) => formatChainLabel(chainId)).join(", ")}
-                      </div>
-                    </td>
-                    <td>
-                      <div className="deadline-cell">
-                        <div>{formatDeadlineWindow(order.deadline)}</div>
-                        <span>{formatTimestamp(order.deadline)}</span>
-                      </div>
-                    </td>
-                    <td>{order.nonce ?? "Unknown"}</td>
-                    <td>{formatBigIntCompact(order.requestedAmountScore)}</td>
-                    <td>
-                      <span className={`status-pill status-${order.status}`}>{order.status}</span>
-                    </td>
+                  <tr className="table-row" onClick={() => setExpandedOrderId(expanded ? null : order.id)}>
+                    {visibleColumns.owner ? (
+                      <td>
+                        <div className="owner-cell">
+                          <div>{formatAddress(order.owner)}</div>
+                          <span>{shortenHex(order.signature, 5, 4)}</span>
+                        </div>
+                      </td>
+                    ) : null}
+                    {visibleColumns.outputs ? <td>{order.outputCount}</td> : null}
+                    {visibleColumns.requested ? (
+                      <td>
+                        <div className="asset-pill-list">
+                          {order.outputs.length === 0 ? (
+                            <span className="asset-pill muted">No outputs</span>
+                          ) : (
+                            order.outputs.slice(0, 3).map((output, index) => (
+                              <span className="asset-pill" key={`${order.id}-asset-${index}`}>
+                                {output.amountDisplay}
+                              </span>
+                            ))
+                          )}
+                          {order.outputs.length > 3 ? (
+                            <span className="asset-pill muted">+{order.outputs.length - 3}</span>
+                          ) : null}
+                        </div>
+                      </td>
+                    ) : null}
+                    {visibleColumns.destination ? (
+                      <td>
+                        <div className="destination-list">
+                          {order.destinationChains.length === 0
+                            ? "Unknown"
+                            : order.destinationChains.map((chainId) => formatChainLabel(chainId)).join(", ")}
+                        </div>
+                      </td>
+                    ) : null}
+                    {visibleColumns.deadline ? (
+                      <td>
+                        <div className="deadline-cell">
+                          <div>{formatDeadlineWindow(order.deadline)}</div>
+                          <span>{formatTimestamp(order.deadline)}</span>
+                        </div>
+                      </td>
+                    ) : null}
+                    {visibleColumns.nonce ? <td>{order.nonce ?? "Unknown"}</td> : null}
+                    {visibleColumns.depth ? <td>{order.requestedAmountDisplay}</td> : null}
+                    {visibleColumns.status ? (
+                      <td>
+                        <span className={`status-pill status-${order.status}`}>{order.status}</span>
+                      </td>
+                    ) : null}
                   </tr>
                   {expanded ? (
                     <tr className="expanded-row">
-                      <td colSpan={8}>
+                      <td colSpan={Math.max(visibleColumnCount, 1)}>
                         <div className="expanded-shell">
                           <div className="expanded-meta">
                             <div>
@@ -247,6 +366,10 @@ export function OrdersTable({ orders }: OrdersTableProps) {
                                   ? order.recipients.map((recipient) => formatAddress(recipient)).join(", ")
                                   : "Unknown"}
                               </strong>
+                            </div>
+                            <div>
+                              <span>Requested mix</span>
+                              <strong>{order.requestedAmountDisplay}</strong>
                             </div>
                           </div>
                           <pre>{JSON.stringify(order.raw, null, 2)}</pre>

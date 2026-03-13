@@ -81,6 +81,7 @@ Observed again during final smoke test on `2026-03-13`:
 - `GET /api/orders` proxies the live Parmigiana orders cache and normalizes transport concerns
 - React + TypeScript frontend built with Vite
 - Frontend served from Rust in production after build output lands in `dist/`
+- Vite dev server now proxies `/api/*` to `http://127.0.0.1:3000` for local frontend development
 
 Why a proxy:
 
@@ -102,19 +103,26 @@ Why a proxy:
 ## Implemented
 
 - Rust `axum` server proxies `GET /api/orders` to the live Parmigiana orders cache
+- Proxy response is now typed and passes through the upstream `nextCursor` when present
 - React + Vite frontend is compiled into `dist/` and served by the Rust app
 - The top section includes:
   - cache health
   - last refresh
+  - last attempt and stale-data signaling
   - order/owner/asset metrics
   - destination split
   - graphical destination bucket depth analysis
 - The detailed section includes:
   - sort controls
-  - owner/token/recipient/chain filters
+  - owner/token/recipient/raw-search/chain filters
+  - column visibility toggles
+  - CSV export
   - status and deadline rendering
   - expandable raw JSON inspection for each order
+- Amount display uses known token decimals for human-readable output formatting
+- Deadline sorting now uses numeric time rather than string comparison
 - Normalization is resilient to minor schema drift and keeps raw payloads available for inspection
+- Unit tests cover normalization and formatting edge cases
 
 ## Local Usage
 
@@ -131,12 +139,22 @@ Then open `http://127.0.0.1:3000`.
 Verification completed with:
 
 ```bash
+npm test
 npm run build
 cargo check
 cargo run
 curl http://127.0.0.1:3000/api/orders
 curl http://127.0.0.1:3000/
 ```
+
+For frontend-only iteration with hot reload:
+
+```bash
+cargo run
+npm run dev
+```
+
+Then open `http://127.0.0.1:5173`.
 
 ## Notes
 

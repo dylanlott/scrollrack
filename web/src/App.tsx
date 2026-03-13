@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useState } from "react";
 
 import { MetricCard } from "./components/MetricCard";
 import { OrderbookDepthChart } from "./components/OrderbookDepthChart";
 import { OrdersTable } from "./components/OrdersTable";
 import { fetchOrders } from "./lib/api";
-import { formatBigIntCompact, formatTimestamp } from "./lib/format";
+import { formatPercent, formatTimestamp } from "./lib/format";
 import { buildOrderBuckets, normalizeOrders } from "./lib/orders";
 import type { OrdersApiResponse } from "./types";
 
@@ -14,51 +14,44 @@ export function App() {
   const [response, setResponse] = useState<OrdersApiResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [lastSuccessfulAt, setLastSuccessfulAt] = useState<string | null>(null);
+  const [lastAttemptAt, setLastAttemptAt] = useState<string | null>(null);
+
+  const refreshOrders = useEffectEvent(async (reason: "initial" | "poll" | "manual") => {
+    const controller = new AbortController();
+
+    try {
+      setLastAttemptAt(new Date().toISOString());
+      if (reason === "initial") {
+        setIsLoading(true);
+      } else {
+        setIsRefreshing(true);
+      }
+
+      const next = await fetchOrders(controller.signal);
+      setResponse(next);
+      setLastSuccessfulAt(next.fetchedAt);
+      setError(null);
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : "Unknown request failure";
+      setError(message);
+    } finally {
+      setIsLoading(false);
+      setIsRefreshing(false);
+    }
+  });
 
   useEffect(() => {
-    let active = true;
-    let intervalId: number | null = null;
-
-    const run = async () => {
-      const controller = new AbortController();
-
-      try {
-        setIsLoading(true);
-
-        const next = await fetchOrders(controller.signal);
-
-        if (!active) {
-          return;
-        }
-
-        setResponse(next);
-        setError(null);
-      } catch (caught) {
-        if (!active) {
-          return;
-        }
-
-        const message = caught instanceof Error ? caught.message : "Unknown request failure";
-        setError(message);
-      } finally {
-        if (active) {
-          setIsLoading(false);
-        }
-      }
-    };
-
-    void run();
-    intervalId = window.setInterval(() => {
-      void run();
+    void refreshOrders("initial");
+    const intervalId = window.setInterval(() => {
+      void refreshOrders("poll");
     }, POLL_MS);
 
     return () => {
-      active = false;
-      if (intervalId !== null) {
-        window.clearInterval(intervalId);
-      }
+      window.clearInterval(intervalId);
     };
-  }, []);
+  }, [refreshOrders]);
 
   const orders = useMemo(() => normalizeOrders(response?.orders ?? []), [response]);
   const buckets = useMemo(() => buildOrderBuckets(orders), [orders]);
@@ -67,7 +60,10 @@ export function App() {
   const uniqueAssets = new Set(orders.flatMap((order) => order.destinationTokens)).size;
   const hostSideCount = orders.filter((order) => order.destinationChains.includes(3151908)).length;
   const rollupSideCount = orders.filter((order) => order.destinationChains.includes(88888)).length;
-  const depthScore = orders.reduce((total, order) => total + order.requestedAmountScore, 0n);
+  const hostShare = orders.length > 0 ? hostSideCount / orders.length : 0;
+  const isStale =
+    Boolean(error && lastSuccessfulAt) &&
+    Date.now() - new Date(lastSuccessfulAt ?? 0).getTime() > POLL_MS * 2;
 
   return (
     <div className="page-shell">
@@ -91,23 +87,54 @@ export function App() {
             </div>
             <div className="status-line">
               <span>Last refresh</span>
-              <strong>{response ? formatTimestamp(response.fetchedAt) : "Pending"}</strong>
+              <strong>{lastSuccessfulAt ? formatTimestamp(lastSuccessfulAt) : "Pending"}</strong>
             </div>
             <div className="status-line">
               <span>Poll interval</span>
               <strong>15s</strong>
             </div>
-            <div className={`status-banner ${error ? "status-banner-error" : "status-banner-ok"}`}>
-              {error ? `Proxy error: ${error}` : isLoading ? "Loading live cache…" : "Proxy healthy"}
+            <div className="status-line">
+              <span>Cursor</span>
+              <strong>{response?.nextCursor?.id ?? "End of visible page"}</strong>
             </div>
+            <button className="refresh-button" type="button" onClick={() => void refreshOrders("manual")}>
+              {isRefreshing ? "Refreshing…" : "Refresh now"}
+            </button>
+            <div
+              className={`status-banner ${
+                error ? "status-banner-error" : isStale ? "status-banner-stale" : "status-banner-ok"
+              }`}
+            >
+              {error
+                ? `Proxy error: ${error}`
+                : isLoading
+                  ? "Loading live cache…"
+                  : isRefreshing
+                    ? "Refreshing live cache…"
+                    : "Proxy healthy"}
+            </div>
+            {lastAttemptAt ? <div className="status-meta">Last attempt: {formatTimestamp(lastAttemptAt)}</div> : null}
+            {isStale ? <div className="status-meta">Displaying stale but last-known-good data.</div> : null}
           </div>
         </div>
       </header>
 
       <section className="metrics-grid">
-        <MetricCard label="Cached Orders" value={String(orders.length)} detail="Live orders currently visible from the public cache." />
-        <MetricCard label="Unique Owners" value={String(uniqueOwners)} detail="Distinct signer addresses represented in cache." />
-        <MetricCard label="Requested Assets" value={String(uniqueAssets)} detail="Unique destination token addresses requested by outputs." />
+        <MetricCard
+          label="Cached Orders"
+          value={String(orders.length)}
+          detail="Live orders currently visible from the public cache."
+        />
+        <MetricCard
+          label="Unique Owners"
+          value={String(uniqueOwners)}
+          detail="Distinct signer addresses represented in cache."
+        />
+        <MetricCard
+          label="Requested Assets"
+          value={String(uniqueAssets)}
+          detail="Unique destination token addresses requested by outputs."
+        />
         <MetricCard
           label="Host vs Rollup"
           value={`${hostSideCount}:${rollupSideCount}`}
@@ -120,18 +147,19 @@ export function App() {
           <p className="eyebrow">Cache Readout</p>
           <h2>{orders.length === 0 ? "Zero-state, but live." : "Depth snapshot from current cache."}</h2>
           <p>
-            Total requested score: <strong>{formatBigIntCompact(depthScore)}</strong>. This is a raw aggregate of output
-            amounts grouped without decimal normalization, useful for relative depth rather than pricing.
+            Requested amounts are decimal-normalized per token before ranking buckets and sorting orders. Cross-asset
+            comparisons are still directional rather than price-aware, so Scroll Rack surfaces token-level buckets and
+            human-readable amount strings instead of pretending there is one canonical notional.
           </p>
         </div>
         <div className="insight-note">
-          The Signet docs describe orders as Permit2-backed user intents. Scroll Rack surfaces the cache as-is, while
-          keeping a raw JSON drawer available for schema drift.
+          <strong>{formatPercent(hostShare)}</strong> of visible orders target the Parmigiana host side. The proxy also
+          passes through the upstream cursor so the next page boundary is observable even before pagination UI lands.
         </div>
       </section>
 
       <OrderbookDepthChart buckets={buckets} />
-      <OrdersTable orders={orders} />
+      <OrdersTable nextCursorId={response?.nextCursor?.id ?? null} orders={orders} />
     </div>
   );
 }
