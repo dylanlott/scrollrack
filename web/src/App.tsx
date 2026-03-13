@@ -8,7 +8,9 @@ import { formatPercent, formatTimestamp } from "./lib/format";
 import { buildOrderBuckets, normalizeOrders } from "./lib/orders";
 import type { OrdersApiResponse } from "./types";
 
-const POLL_MS = 15_000;
+const DEFAULT_POLL_MS = 60_000;
+const configuredPollMs = Number(import.meta.env.VITE_ORDERS_POLL_MS ?? DEFAULT_POLL_MS);
+const POLL_MS = Number.isFinite(configuredPollMs) ? Math.max(configuredPollMs, 0) : DEFAULT_POLL_MS;
 
 export function App() {
   const [response, setResponse] = useState<OrdersApiResponse | null>(null);
@@ -22,16 +24,17 @@ export function App() {
     const controller = new AbortController();
 
     try {
-      setLastAttemptAt(new Date().toISOString());
       if (reason === "initial") {
+        setLastAttemptAt(new Date().toISOString());
         setIsLoading(true);
-      } else {
+      } else if (reason === "manual") {
+        setLastAttemptAt(new Date().toISOString());
         setIsRefreshing(true);
       }
 
       const next = await fetchOrders(controller.signal);
-      setResponse(next);
-      setLastSuccessfulAt(next.fetchedAt);
+      setResponse((current) => (current?.fetchedAt === next.fetchedAt ? current : next));
+      setLastSuccessfulAt((current) => (current === next.fetchedAt ? current : next.fetchedAt));
       setError(null);
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : "Unknown request failure";
@@ -44,6 +47,10 @@ export function App() {
 
   useEffect(() => {
     void refreshOrders("initial");
+    if (POLL_MS <= 0) {
+      return;
+    }
+
     const intervalId = window.setInterval(() => {
       if (document.visibilityState === "visible") {
         void refreshOrders("poll");
@@ -51,7 +58,8 @@ export function App() {
     }, POLL_MS);
 
     const handleVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
+      const lastSuccessAge = lastSuccessfulAt ? Date.now() - new Date(lastSuccessfulAt).getTime() : Number.POSITIVE_INFINITY;
+      if (document.visibilityState === "visible" && lastSuccessAge >= POLL_MS) {
         void refreshOrders("poll");
       }
     };
@@ -62,7 +70,7 @@ export function App() {
       window.clearInterval(intervalId);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [refreshOrders]);
+  }, [lastSuccessfulAt, refreshOrders]);
 
   const orders = useMemo(() => normalizeOrders(response?.orders ?? []), [response]);
   const buckets = useMemo(() => buildOrderBuckets(orders), [orders]);
@@ -75,6 +83,7 @@ export function App() {
   const isStale =
     Boolean(error && lastSuccessfulAt) &&
     Date.now() - new Date(lastSuccessfulAt ?? 0).getTime() > POLL_MS * 2;
+  const pollLabel = POLL_MS <= 0 ? "Manual only" : `${Math.round(POLL_MS / 1000)}s`;
 
   return (
     <div className="page-shell">
@@ -102,7 +111,7 @@ export function App() {
             </div>
             <div className="status-line">
               <span>Poll interval</span>
-              <strong>15s</strong>
+              <strong>{pollLabel}</strong>
             </div>
             <div className="status-line">
               <span>Cursor</span>
@@ -122,7 +131,9 @@ export function App() {
                   ? "Loading live cache…"
                   : isRefreshing
                     ? "Refreshing live cache…"
-                    : "Proxy healthy"}
+                    : POLL_MS <= 0
+                      ? "Manual refresh mode"
+                      : "Proxy healthy"}
             </div>
             {lastAttemptAt ? <div className="status-meta">Last attempt: {formatTimestamp(lastAttemptAt)}</div> : null}
             {isStale ? <div className="status-meta">Displaying stale but last-known-good data.</div> : null}

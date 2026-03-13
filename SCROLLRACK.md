@@ -143,6 +143,13 @@ To change the upstream cache sleep window:
 SCROLLRACK_ORDERS_CACHE_SLEEP_MS=30000 cargo run
 ```
 
+To reduce frontend polling further or disable it entirely:
+
+```bash
+VITE_ORDERS_POLL_MS=120000 npm run dev
+VITE_ORDERS_POLL_MS=0 npm run dev
+```
+
 Verification completed with:
 
 ```bash

@@ -26,7 +26,7 @@ use tower_http::{
 
 const DEFAULT_UPSTREAM: &str = "https://transactions.parmigiana.signet.sh/orders";
 const DEFAULT_PORT: u16 = 3000;
-const DEFAULT_UPSTREAM_SLEEP_MS: u64 = 15_000;
+const DEFAULT_UPSTREAM_SLEEP_MS: u64 = 1_000;
 
 #[derive(Clone)]
 struct AppState {
