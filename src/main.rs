@@ -1,4 +1,11 @@
-use std::{collections::BTreeMap, env, net::SocketAddr, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    env,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
     Json, Router,
@@ -11,6 +18,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::sync::Mutex;
 use tower_http::{
     services::{ServeDir, ServeFile},
     trace::TraceLayer,
@@ -18,17 +26,26 @@ use tower_http::{
 
 const DEFAULT_UPSTREAM: &str = "https://transactions.parmigiana.signet.sh/orders";
 const DEFAULT_PORT: u16 = 3000;
+const DEFAULT_UPSTREAM_SLEEP_MS: u64 = 15_000;
 
 #[derive(Clone)]
 struct AppState {
     client: Client,
     upstream_orders_url: String,
+    upstream_sleep: Duration,
+    orders_cache: Arc<Mutex<CachedOrdersState>>,
 }
 
 #[derive(Debug)]
 struct AppError {
     status: StatusCode,
     message: String,
+}
+
+#[derive(Debug, Default)]
+struct CachedOrdersState {
+    last_refresh: Option<Instant>,
+    last_response: Option<OrdersResponse>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,10 +155,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &env::var("SCROLLRACK_UPSTREAM_ORDERS_URL").unwrap_or_else(|_| DEFAULT_UPSTREAM.to_string()),
     )
     .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
+    let upstream_sleep = Duration::from_millis(
+        env::var("SCROLLRACK_ORDERS_CACHE_SLEEP_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_UPSTREAM_SLEEP_MS),
+    );
     let state = AppState {
         client: Client::builder().build()?,
         upstream_orders_url,
+        upstream_sleep,
+        orders_cache: Arc::new(Mutex::new(CachedOrdersState::default())),
     };
+    let upstream_sleep_ms = state.upstream_sleep.as_millis();
 
     let static_root = dist_dir();
     let app = Router::new()
@@ -160,7 +186,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .layer(TraceLayer::new_for_http());
 
     let address = SocketAddr::from(([127, 0, 0, 1], port));
-    println!("Scroll Rack listening on http://{}", address);
+    println!(
+        "Scroll Rack listening on http://{} with upstream cache sleep {}ms",
+        address,
+        upstream_sleep_ms
+    );
 
     let listener = tokio::net::TcpListener::bind(address).await?;
     axum::serve(listener, app).await?;
@@ -169,6 +199,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn get_orders(State(state): State<AppState>) -> Result<Json<OrdersResponse>, AppError> {
+    let mut cache = state.orders_cache.lock().await;
+
+    if let (Some(last_refresh), Some(last_response)) = (&cache.last_refresh, &cache.last_response) {
+        if last_refresh.elapsed() < state.upstream_sleep {
+            return Ok(Json(last_response.clone()));
+        }
+    }
+
+    let fresh = fetch_upstream_orders(&state).await?;
+    cache.last_refresh = Some(Instant::now());
+    cache.last_response = Some(fresh.clone());
+
+    Ok(Json(fresh))
+}
+
+async fn fetch_upstream_orders(state: &AppState) -> Result<OrdersResponse, AppError> {
     let response = state
         .client
         .get(&state.upstream_orders_url)
@@ -197,13 +243,13 @@ async fn get_orders(State(state): State<AppState>) -> Result<Json<OrdersResponse
             message: format!("upstream orders cache returned invalid JSON: {error}"),
         })?;
 
-    Ok(Json(OrdersResponse {
+    Ok(OrdersResponse {
         count: body.orders.len(),
         fetched_at: now_rfc3339()?,
-        source: state.upstream_orders_url,
+        source: state.upstream_orders_url.clone(),
         next_cursor: body.next_cursor,
         orders: body.orders,
-    }))
+    })
 }
 
 fn dist_dir() -> PathBuf {

@@ -104,6 +104,7 @@ Why a proxy:
 
 - Rust `axum` server proxies `GET /api/orders` to the live Parmigiana orders cache
 - Proxy response is now typed and passes through the upstream `nextCursor` when present
+- The backend throttles upstream order-cache fetches and serves cached responses inside a configurable sleep window
 - React + Vite frontend is compiled into `dist/` and served by the Rust app
 - The top section includes:
   - cache health
@@ -135,6 +136,12 @@ cargo run
 ```
 
 Then open `http://127.0.0.1:3000`.
+
+To change the upstream cache sleep window:
+
+```bash
+SCROLLRACK_ORDERS_CACHE_SLEEP_MS=30000 cargo run
+```
 
 Verification completed with:
 
