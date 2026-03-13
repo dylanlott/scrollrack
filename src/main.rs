@@ -5,7 +5,7 @@ use axum::{
     extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{any, get},
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -134,8 +134,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .and_then(|value| value.parse::<u16>().ok())
         .unwrap_or(DEFAULT_PORT);
-    let upstream_orders_url = env::var("SCROLLRACK_UPSTREAM_ORDERS_URL")
-        .unwrap_or_else(|_| DEFAULT_UPSTREAM.to_string());
+    let upstream_orders_url = validate_upstream_orders_url(
+        &env::var("SCROLLRACK_UPSTREAM_ORDERS_URL").unwrap_or_else(|_| DEFAULT_UPSTREAM.to_string()),
+    )
+    .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
     let state = AppState {
         client: Client::builder().build()?,
         upstream_orders_url,
@@ -144,6 +146,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let static_root = dist_dir();
     let app = Router::new()
         .route("/api/orders", get(get_orders))
+        .route("/api/{*path}", any(block_unknown_api))
+        .route("/bundles", any(block_cache_route))
+        .route("/bundles/{*path}", any(block_cache_route))
+        .route("/transactions", any(block_cache_route))
+        .route("/transactions/{*path}", any(block_cache_route))
+        .route("/orders", any(block_cache_route))
+        .route("/orders/{*path}", any(block_cache_route))
         .with_state(state)
         .fallback_service(
             ServeDir::new(&static_root).not_found_service(ServeFile::new(static_root.join("index.html"))),
@@ -210,4 +219,34 @@ fn now_rfc3339() -> Result<String, AppError> {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("failed to format server timestamp: {error}"),
         })
+}
+
+fn validate_upstream_orders_url(candidate: &str) -> Result<String, String> {
+    if candidate.contains("/bundles") {
+        return Err("SCROLLRACK_UPSTREAM_ORDERS_URL must point to the orders cache, not bundles".to_string());
+    }
+
+    if !candidate.ends_with("/orders") {
+        return Err("SCROLLRACK_UPSTREAM_ORDERS_URL must end with /orders".to_string());
+    }
+
+    Ok(candidate.to_string())
+}
+
+async fn block_unknown_api() -> impl IntoResponse {
+    (
+        StatusCode::NOT_FOUND,
+        Json(ErrorResponse {
+            error: "unknown Scroll Rack API route".to_string(),
+        }),
+    )
+}
+
+async fn block_cache_route() -> impl IntoResponse {
+    (
+        StatusCode::GONE,
+        Json(ErrorResponse {
+            error: "Scroll Rack does not proxy bundles or raw cache routes directly; use /api/orders".to_string(),
+        }),
+    )
 }

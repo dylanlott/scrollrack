@@ -45,11 +45,22 @@ export function App() {
   useEffect(() => {
     void refreshOrders("initial");
     const intervalId = window.setInterval(() => {
-      void refreshOrders("poll");
+      if (document.visibilityState === "visible") {
+        void refreshOrders("poll");
+      }
     }, POLL_MS);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void refreshOrders("poll");
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
 
     return () => {
       window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, [refreshOrders]);
 
