@@ -45,6 +45,7 @@ export function OrdersTable({ orders, nextCursorId }: OrdersTableProps) {
   const [recipientFilter, setRecipientFilter] = useState("");
   const [rawSearchFilter, setRawSearchFilter] = useState("");
   const [chainFilter, setChainFilter] = useState("all");
+  const [changeFilter, setChangeFilter] = useState("all");
   const [expandedOrderId, setExpandedOrderId] = useState<string | null>(null);
   const [visibleColumns, setVisibleColumns] = useState({
     owner: true,
@@ -84,6 +85,10 @@ export function OrdersTable({ orders, nextCursorId }: OrdersTableProps) {
           return false;
         }
 
+        if (changeFilter !== "all" && order.changeState !== changeFilter) {
+          return false;
+        }
+
         if (ownerNeedle && !(order.owner ?? "").toLowerCase().includes(ownerNeedle)) {
           return false;
         }
@@ -116,7 +121,7 @@ export function OrdersTable({ orders, nextCursorId }: OrdersTableProps) {
         const comparison = compareValues(left, right, sortKey);
         return sortDirection === "asc" ? comparison : comparison * -1;
       });
-  }, [chainFilter, deferredOwner, deferredRawSearch, deferredRecipient, deferredToken, orders, sortDirection, sortKey]);
+  }, [chainFilter, changeFilter, deferredOwner, deferredRawSearch, deferredRecipient, deferredToken, orders, sortDirection, sortKey]);
 
   const visibleColumnCount = Object.values(visibleColumns).filter(Boolean).length;
 
@@ -147,6 +152,8 @@ export function OrdersTable({ orders, nextCursorId }: OrdersTableProps) {
         "destinationChains",
         "deadline",
         "nonce",
+        "changeState",
+        "changedFields",
         "status",
       ],
       ...filteredOrders.map((order) => [
@@ -157,6 +164,8 @@ export function OrdersTable({ orders, nextCursorId }: OrdersTableProps) {
         order.destinationChains.map((chainId) => formatChainLabel(chainId)).join(" | "),
         order.deadline ?? "",
         order.nonce ?? "",
+        order.changeState,
+        order.changedFields.join(" | "),
         order.status,
       ]),
     ];
@@ -220,6 +229,15 @@ export function OrdersTable({ orders, nextCursorId }: OrdersTableProps) {
                 {formatChainLabel(chainId)}
               </option>
             ))}
+          </select>
+        </label>
+        <label>
+          <span>Change</span>
+          <select value={changeFilter} onChange={(event) => setChangeFilter(event.target.value)}>
+            <option value="all">All change states</option>
+            <option value="new">New</option>
+            <option value="updated">Updated</option>
+            <option value="unchanged">Unchanged</option>
           </select>
         </label>
       </div>
@@ -293,11 +311,17 @@ export function OrdersTable({ orders, nextCursorId }: OrdersTableProps) {
 
               return (
                 <Fragment key={order.id}>
-                  <tr className="table-row" onClick={() => setExpandedOrderId(expanded ? null : order.id)}>
+                  <tr
+                    className={`table-row table-row-${order.changeState}`}
+                    onClick={() => setExpandedOrderId(expanded ? null : order.id)}
+                  >
                     {visibleColumns.owner ? (
                       <td>
                         <div className="owner-cell">
-                          <div>{formatAddress(order.owner)}</div>
+                          <div className="owner-cell-title">
+                            <span className={`change-pill change-pill-${order.changeState}`}>{order.changeState}</span>
+                            <strong>{formatAddress(order.owner)}</strong>
+                          </div>
                           <span>{shortenHex(order.signature, 5, 4)}</span>
                         </div>
                       </td>
@@ -342,7 +366,23 @@ export function OrdersTable({ orders, nextCursorId }: OrdersTableProps) {
                     {visibleColumns.depth ? <td>{order.requestedAmountDisplay}</td> : null}
                     {visibleColumns.status ? (
                       <td>
-                        <span className={`status-pill status-${order.status}`}>{order.status}</span>
+                        <div className="status-stack">
+                          <span className={`status-pill status-${order.status}`}>{order.status}</span>
+                          <span className={`signal-pill signal-pill-${order.fillabilityTier}`}>
+                            {order.fillabilityTier} {order.fillabilityScore}
+                          </span>
+                          <div className="signal-pill-row">
+                            {order.urgencyFlags.length === 0 ? (
+                              <span className="signal-pill signal-pill-neutral">steady</span>
+                            ) : (
+                              order.urgencyFlags.map((flag) => (
+                                <span className={`signal-pill signal-pill-${flag}`} key={`${order.id}-${flag}`}>
+                                  {flag}
+                                </span>
+                              ))
+                            )}
+                          </div>
+                        </div>
                       </td>
                     ) : null}
                   </tr>
@@ -371,6 +411,14 @@ export function OrdersTable({ orders, nextCursorId }: OrdersTableProps) {
                               <span>Requested mix</span>
                               <strong>{order.requestedAmountDisplay}</strong>
                             </div>
+                            <div>
+                              <span>Changed fields</span>
+                              <strong>{order.changedFields.length > 0 ? order.changedFields.join(", ") : "No diff"}</strong>
+                            </div>
+                            <div>
+                              <span>Fillability</span>
+                              <strong>{`${order.fillabilityTier} ${order.fillabilityScore}`}</strong>
+                            </div>
                           </div>
                           <pre>{JSON.stringify(order.raw, null, 2)}</pre>
                         </div>
@@ -385,7 +433,7 @@ export function OrdersTable({ orders, nextCursorId }: OrdersTableProps) {
 
         {filteredOrders.length === 0 ? (
           <div className="table-empty">
-            No orders match the current filters. Adjust the search fields or wait for new cache entries.
+            No orders match the current filters. Adjust the search, change-state, or chain filters and try again.
           </div>
         ) : null}
       </div>

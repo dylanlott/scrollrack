@@ -8,10 +8,11 @@ use std::{
 };
 
 use axum::{
+    body::Body,
     Json, Router,
-    extract::State,
+    extract::{Request, State},
     http::StatusCode,
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
     routing::{any, get},
 };
 use reqwest::Client;
@@ -19,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::Mutex;
+use tower::ServiceExt;
 use tower_http::{
     services::{ServeDir, ServeFile},
     trace::TraceLayer,
@@ -34,6 +36,8 @@ struct AppState {
     upstream_orders_url: String,
     upstream_sleep: Duration,
     orders_cache: Arc<Mutex<CachedOrdersState>>,
+    static_root: PathBuf,
+    dev_server_url: Option<String>,
 }
 
 #[derive(Debug)]
@@ -161,15 +165,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(DEFAULT_UPSTREAM_SLEEP_MS),
     );
+    let static_root = dist_dir();
+    let dev_server_url = env::var("SCROLLRACK_DEV_SERVER_URL")
+        .ok()
+        .and_then(|value| normalize_dev_server_url(&value));
     let state = AppState {
         client: Client::builder().build()?,
         upstream_orders_url,
         upstream_sleep,
         orders_cache: Arc::new(Mutex::new(CachedOrdersState::default())),
+        static_root,
+        dev_server_url,
     };
     let upstream_sleep_ms = state.upstream_sleep.as_millis();
+    let hot_reload_url = state.dev_server_url.clone();
 
-    let static_root = dist_dir();
     let app = Router::new()
         .route("/api/orders", get(get_orders))
         .route("/api/{*path}", any(block_unknown_api))
@@ -179,10 +189,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/transactions/{*path}", any(block_cache_route))
         .route("/orders", any(block_cache_route))
         .route("/orders/{*path}", any(block_cache_route))
+        .fallback(any(serve_app))
         .with_state(state)
-        .fallback_service(
-            ServeDir::new(&static_root).not_found_service(ServeFile::new(static_root.join("index.html"))),
-        )
         .layer(TraceLayer::new_for_http());
 
     let address = SocketAddr::from(([127, 0, 0, 1], port));
@@ -191,6 +199,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         address,
         upstream_sleep_ms
     );
+    if let Some(dev_server_url) = &hot_reload_url {
+        println!(
+            "Hot reload enabled: serving Vite dev shell from {} on the Scroll Rack origin",
+            dev_server_url
+        );
+    }
 
     let listener = tokio::net::TcpListener::bind(address).await?;
     axum::serve(listener, app).await?;
@@ -294,5 +308,63 @@ async fn block_cache_route() -> impl IntoResponse {
         Json(ErrorResponse {
             error: "Scroll Rack does not proxy bundles or raw cache routes directly; use /api/orders".to_string(),
         }),
+    )
+}
+
+async fn serve_app(State(state): State<AppState>, request: Request<Body>) -> Response {
+    if let Some(dev_server_url) = &state.dev_server_url {
+        return Html(dev_shell_html(dev_server_url)).into_response();
+    }
+
+    let static_root = state.static_root.clone();
+    match ServeDir::new(&static_root)
+        .not_found_service(ServeFile::new(static_root.join("index.html")))
+        .oneshot(request)
+        .await
+    {
+        Ok(response) => response.map(Body::new),
+        Err(error) => {
+            AppError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: format!("failed to serve static app shell: {error}"),
+            }
+            .into_response()
+        }
+    }
+}
+
+fn normalize_dev_server_url(candidate: &str) -> Option<String> {
+    let trimmed = candidate.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    Some(trimmed.to_string())
+}
+
+fn dev_shell_html(dev_server_url: &str) -> String {
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <title>Scroll Rack</title>
+    <meta
+      name="description"
+      content="Scroll Rack is a live Signet Parmigiana orderbook with graphical analysis and a detailed order cache view."
+    />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="{0}/@vite/client"></script>
+    <script type="module" src="{0}/src/main.tsx"></script>
+  </body>
+</html>
+"#,
+        dev_server_url
     )
 }

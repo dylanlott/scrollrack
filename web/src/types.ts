@@ -64,8 +64,21 @@ export type NormalizedOrder = {
   outputCount: number;
   requestedAmountScore: bigint;
   requestedAmountDisplay: string;
+  ageSeconds: number | null;
+  fillabilityScore: number;
+  fillabilityTier: "high" | "medium" | "low";
+  urgencyFlags: Array<"priority" | "expiring-soon" | "stale">;
+  changeState: "new" | "updated" | "unchanged";
+  changedFields: string[];
   searchIndex: string;
   raw: ApiOrder;
+};
+
+export type OrderChangeSummary = {
+  newOrders: number;
+  updatedOrders: number;
+  unchangedOrders: number;
+  goneOrders: number;
 };
 
 export type OrdersApiResponse = {
@@ -87,4 +100,7 @@ export type OrderBucket = {
   cumulativeRequested: bigint;
   cumulativeRequestedScore: bigint;
   cumulativeRequestedDisplay: string;
+  deltaOrderCount: number;
+  deltaRequestedScore: bigint;
+  changeState: "new" | "expanded" | "reduced" | "unchanged";
 };

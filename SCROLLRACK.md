@@ -170,6 +170,14 @@ npm run dev
 
 Then open `http://127.0.0.1:5173`.
 
+For full-stack development on the Scroll Rack origin with frontend hot reload and automatic Rust server restarts:
+
+```bash
+npm run dev:server
+```
+
+Then open `http://127.0.0.1:3000`. The dev runner starts Vite, serves the Vite client through the Rust server using `SCROLLRACK_DEV_SERVER_URL`, and restarts `cargo run` whenever backend files change.
+
 ## Notes
 
 - The live endpoint may return zero or non-zero orders depending on the moment; both are normal product conditions

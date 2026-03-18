@@ -1,4 +1,5 @@
 import type { OrderBucket } from "../types";
+
 type OrderbookDepthChartProps = {
   buckets: OrderBucket[];
 };
@@ -6,6 +7,14 @@ type OrderbookDepthChartProps = {
 function tokenTone(index: number): string {
   const tones = ["#8f6f42", "#b5864c", "#6e5440", "#c8a26c", "#927250"];
   return tones[index % tones.length];
+}
+
+function formatBucketDelta(delta: number): string {
+  if (delta === 0) {
+    return "flat";
+  }
+
+  return `${delta > 0 ? "+" : ""}${delta} orders`;
 }
 
 export function OrderbookDepthChart({ buckets }: OrderbookDepthChartProps) {
@@ -107,6 +116,9 @@ export function OrderbookDepthChart({ buckets }: OrderbookDepthChartProps) {
                 <div className="bucket-meta">
                   <span>{bucket.orderCount} orders</span>
                   <span>{bucket.ownerCount} owners</span>
+                  <span className={`bucket-delta bucket-delta-${bucket.changeState}`}>
+                    {bucket.changeState === "new" ? "new bucket" : formatBucketDelta(bucket.deltaOrderCount)}
+                  </span>
                 </div>
               </div>
               <div className="bucket-value">{bucket.cumulativeRequestedDisplay}</div>

@@ -1,14 +1,14 @@
-import { useEffect, useEffectEvent, useMemo, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 
 import { MetricCard } from "./components/MetricCard";
 import { OrderbookDepthChart } from "./components/OrderbookDepthChart";
 import { OrdersTable } from "./components/OrdersTable";
 import { fetchOrders } from "./lib/api";
-import { formatPercent, formatTimestamp } from "./lib/format";
-import { buildOrderBuckets, normalizeOrders } from "./lib/orders";
-import type { OrdersApiResponse } from "./types";
+import { formatAddress, formatDeadlineWindow, formatPercent, formatTimestamp } from "./lib/format";
+import { annotateBucketChanges, annotateOrderChanges, buildOrderBuckets, normalizeOrders } from "./lib/orders";
+import type { OrderBucket, OrdersApiResponse } from "./types";
 
-const DEFAULT_POLL_MS = 60_000;
+const DEFAULT_POLL_MS = 1_000;
 const configuredPollMs = Number(import.meta.env.VITE_ORDERS_POLL_MS ?? DEFAULT_POLL_MS);
 const POLL_MS = Number.isFinite(configuredPollMs) ? Math.max(configuredPollMs, 0) : DEFAULT_POLL_MS;
 
@@ -19,6 +19,9 @@ export function App() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [lastSuccessfulAt, setLastSuccessfulAt] = useState<string | null>(null);
   const [lastAttemptAt, setLastAttemptAt] = useState<string | null>(null);
+  const previousOrdersRef = useRef<ReturnType<typeof normalizeOrders>>([]);
+  const previousBucketsRef = useRef<OrderBucket[]>([]);
+  const hasBaselineRef = useRef(false);
 
   const refreshOrders = useEffectEvent(async (reason: "initial" | "poll" | "manual") => {
     const controller = new AbortController();
@@ -73,17 +76,48 @@ export function App() {
   }, [lastSuccessfulAt, refreshOrders]);
 
   const orders = useMemo(() => normalizeOrders(response?.orders ?? []), [response]);
-  const buckets = useMemo(() => buildOrderBuckets(orders), [orders]);
+  const { annotatedOrders, buckets, changeSummary } = useMemo(() => {
+    const nextBuckets = buildOrderBuckets(orders);
+    const orderChanges = annotateOrderChanges(previousOrdersRef.current, orders, hasBaselineRef.current);
+    const bucketChanges = annotateBucketChanges(previousBucketsRef.current, nextBuckets, hasBaselineRef.current);
 
-  const uniqueOwners = new Set(orders.map((order) => order.owner).filter(Boolean)).size;
-  const uniqueAssets = new Set(orders.flatMap((order) => order.destinationTokens)).size;
-  const hostSideCount = orders.filter((order) => order.destinationChains.includes(3151908)).length;
-  const rollupSideCount = orders.filter((order) => order.destinationChains.includes(88888)).length;
-  const hostShare = orders.length > 0 ? hostSideCount / orders.length : 0;
+    return {
+      annotatedOrders: orderChanges.orders,
+      buckets: bucketChanges,
+      changeSummary: orderChanges.summary,
+    };
+  }, [orders]);
+
+  useEffect(() => {
+    previousOrdersRef.current = orders;
+    previousBucketsRef.current = buildOrderBuckets(orders);
+    hasBaselineRef.current = response !== null;
+  }, [orders, response]);
+
+  const uniqueOwners = new Set(annotatedOrders.map((order) => order.owner).filter(Boolean)).size;
+  const uniqueAssets = new Set(annotatedOrders.flatMap((order) => order.destinationTokens)).size;
+  const hostSideCount = annotatedOrders.filter((order) => order.destinationChains.includes(3151908)).length;
+  const rollupSideCount = annotatedOrders.filter((order) => order.destinationChains.includes(88888)).length;
+  const hostShare = annotatedOrders.length > 0 ? hostSideCount / annotatedOrders.length : 0;
   const isStale =
     Boolean(error && lastSuccessfulAt) &&
     Date.now() - new Date(lastSuccessfulAt ?? 0).getTime() > POLL_MS * 2;
   const pollLabel = POLL_MS <= 0 ? "Manual only" : `${Math.round(POLL_MS / 1000)}s`;
+  const changedBucketCount = buckets.filter((bucket) => bucket.changeState !== "unchanged").length;
+  const priorityCount = annotatedOrders.filter((order) => order.urgencyFlags.includes("priority")).length;
+  const expiringSoonCount = annotatedOrders.filter((order) => order.urgencyFlags.includes("expiring-soon")).length;
+  const actionableOrders = useMemo(() => {
+    return [...annotatedOrders]
+      .filter((order) => order.status !== "expired")
+      .sort((left, right) => {
+        if (left.fillabilityScore !== right.fillabilityScore) {
+          return right.fillabilityScore - left.fillabilityScore;
+        }
+
+        return (left.deadlineEpochMs ?? Number.MAX_SAFE_INTEGER) - (right.deadlineEpochMs ?? Number.MAX_SAFE_INTEGER);
+      })
+      .slice(0, 3);
+  }, [annotatedOrders]);
 
   return (
     <div className="page-shell">
@@ -144,7 +178,7 @@ export function App() {
       <section className="metrics-grid">
         <MetricCard
           label="Cached Orders"
-          value={String(orders.length)}
+          value={String(annotatedOrders.length)}
           detail="Live orders currently visible from the public cache."
         />
         <MetricCard
@@ -164,10 +198,39 @@ export function App() {
         />
       </section>
 
+      <section className="session-summary">
+        <div>
+          <p className="eyebrow">Refresh Deltas</p>
+          <h2>{response ? "What changed since the previous cache snapshot" : "Waiting for baseline snapshot"}</h2>
+        </div>
+        <div className="session-summary-grid">
+          <div className="session-chip session-chip-new">
+            <span>New</span>
+            <strong>{changeSummary.newOrders}</strong>
+          </div>
+          <div className="session-chip session-chip-updated">
+            <span>Updated</span>
+            <strong>{changeSummary.updatedOrders}</strong>
+          </div>
+          <div className="session-chip">
+            <span>Unchanged</span>
+            <strong>{changeSummary.unchangedOrders}</strong>
+          </div>
+          <div className="session-chip session-chip-gone">
+            <span>Gone</span>
+            <strong>{changeSummary.goneOrders}</strong>
+          </div>
+          <div className="session-chip">
+            <span>Changed Buckets</span>
+            <strong>{changedBucketCount}</strong>
+          </div>
+        </div>
+      </section>
+
       <section className="insight-strip">
         <div>
           <p className="eyebrow">Cache Readout</p>
-          <h2>{orders.length === 0 ? "Zero-state, but live." : "Depth snapshot from current cache."}</h2>
+          <h2>{annotatedOrders.length === 0 ? "Zero-state, but live." : "Depth snapshot from current cache."}</h2>
           <p>
             Requested amounts are decimal-normalized per token before ranking buckets and sorting orders. Cross-asset
             comparisons are still directional rather than price-aware, so Scroll Rack surfaces token-level buckets and
@@ -180,8 +243,58 @@ export function App() {
         </div>
       </section>
 
+      <section className="triage-strip">
+        <div className="triage-copy">
+          <p className="eyebrow">Triage</p>
+          <h2>Most actionable orders right now</h2>
+          <p>
+            Fillability is a heuristic based on freshness, deadline proximity, requested complexity, familiar assets,
+            and normalized size. It is intentionally opinionated and directional rather than pretending to be an
+            execution guarantee.
+          </p>
+          <div className="triage-meta">
+            <span>{priorityCount} priority orders</span>
+            <span>{expiringSoonCount} expiring soon</span>
+          </div>
+        </div>
+        <div className="actionable-list">
+          {actionableOrders.length === 0 ? (
+            <div className="actionable-card actionable-card-empty">
+              No currently actionable live orders. Wait for new cache entries or refresh the snapshot.
+            </div>
+          ) : (
+            actionableOrders.map((order) => (
+              <article className="actionable-card" key={order.id}>
+                <div className="actionable-card-topline">
+                  <strong>{formatAddress(order.owner)}</strong>
+                  <span className={`signal-pill signal-pill-${order.fillabilityTier}`}>
+                    {order.fillabilityTier} {order.fillabilityScore}
+                  </span>
+                </div>
+                <p>{order.requestedAmountDisplay}</p>
+                <div className="actionable-meta">
+                  <span>{formatDeadlineWindow(order.deadline)}</span>
+                  <span>{order.destinationChains.length > 0 ? `${order.destinationChains.length} destination chains` : "Unknown route"}</span>
+                </div>
+                <div className="signal-pill-row">
+                  {order.urgencyFlags.length === 0 ? (
+                    <span className="signal-pill signal-pill-neutral">steady</span>
+                  ) : (
+                    order.urgencyFlags.map((flag) => (
+                      <span className={`signal-pill signal-pill-${flag}`} key={`${order.id}-${flag}`}>
+                        {flag}
+                      </span>
+                    ))
+                  )}
+                </div>
+              </article>
+            ))
+          )}
+        </div>
+      </section>
+
       <OrderbookDepthChart buckets={buckets} />
-      <OrdersTable nextCursorId={response?.nextCursor?.id ?? null} orders={orders} />
+      <OrdersTable nextCursorId={response?.nextCursor?.id ?? null} orders={annotatedOrders} />
     </div>
   );
 }

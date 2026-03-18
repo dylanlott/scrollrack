@@ -1,4 +1,11 @@
-import type { ApiOrder, ApiOrderOutput, NormalizedOrder, NormalizedOrderOutput, OrderBucket } from "../types";
+import type {
+  ApiOrder,
+  ApiOrderOutput,
+  NormalizedOrder,
+  NormalizedOrderOutput,
+  OrderBucket,
+  OrderChangeSummary,
+} from "../types";
 import {
   formatChainLabel,
   formatTokenAmount,
@@ -158,6 +165,176 @@ function summarizeRequested(outputs: NormalizedOrderOutput[]): string {
   return outputs.map((output) => output.amountDisplay).join(" | ");
 }
 
+function clampScore(score: number): number {
+  return Math.max(0, Math.min(100, Math.round(score)));
+}
+
+function deriveAgeSeconds(createdAt: string | null, updatedAt: string | null): number | null {
+  const source = updatedAt ?? createdAt;
+  if (!source) {
+    return null;
+  }
+
+  const epochMs = toEpochMs(source);
+  if (epochMs === null) {
+    return null;
+  }
+
+  return Math.max(0, Math.floor((Date.now() - epochMs) / 1000));
+}
+
+function deriveFillability(
+  outputs: NormalizedOrderOutput[],
+  status: NormalizedOrder["status"],
+  deadline: string | null,
+  ageSeconds: number | null,
+  requestedAmountScore: bigint,
+): Pick<NormalizedOrder, "fillabilityScore" | "fillabilityTier" | "urgencyFlags"> {
+  let score = 0;
+
+  if (status === "live") {
+    score += 28;
+  } else if (status === "unknown") {
+    score += 12;
+  }
+
+  if (ageSeconds === null) {
+    score += 6;
+  } else if (ageSeconds <= 300) {
+    score += 22;
+  } else if (ageSeconds <= 1800) {
+    score += 16;
+  } else if (ageSeconds <= 14_400) {
+    score += 8;
+  } else {
+    score += 2;
+  }
+
+  if (outputs.length === 1) {
+    score += 14;
+  } else if (outputs.length <= 2) {
+    score += 9;
+  } else if (outputs.length > 0) {
+    score += 4;
+  }
+
+  const knownTokenCount = outputs.filter((output) => Boolean(getTokenMetadata(output.token))).length;
+  if (knownTokenCount === outputs.length && outputs.length > 0) {
+    score += 16;
+  } else if (knownTokenCount > 0) {
+    score += 10;
+  } else {
+    score += 4;
+  }
+
+  const knownChainCount = outputs.filter((output) => output.chainId === 3151908 || output.chainId === 88888).length;
+  if (knownChainCount === outputs.length && outputs.length > 0) {
+    score += 10;
+  } else if (knownChainCount > 0) {
+    score += 6;
+  } else {
+    score += 3;
+  }
+
+  if (requestedAmountScore <= 5_000_000n) {
+    score += 10;
+  } else if (requestedAmountScore <= 50_000_000n) {
+    score += 6;
+  } else if (requestedAmountScore > 0n) {
+    score += 2;
+  }
+
+  const fillabilityScore = clampScore(score);
+  const fillabilityTier: NormalizedOrder["fillabilityTier"] =
+    fillabilityScore >= 70 ? "high" : fillabilityScore >= 45 ? "medium" : "low";
+  const urgencyFlags: NormalizedOrder["urgencyFlags"] = [];
+  const secondsRemaining = secondsUntil(deadline);
+
+  if (fillabilityTier === "high") {
+    urgencyFlags.push("priority");
+  }
+
+  if (secondsRemaining !== null && secondsRemaining >= 0 && secondsRemaining <= 300) {
+    urgencyFlags.push("expiring-soon");
+  }
+
+  if (ageSeconds !== null && ageSeconds >= 21_600) {
+    urgencyFlags.push("stale");
+  }
+
+  return {
+    fillabilityScore,
+    fillabilityTier,
+    urgencyFlags,
+  };
+}
+
+function serializeOutputs(outputs: NormalizedOrderOutput[]): string {
+  return outputs
+    .map((output) =>
+      [
+        output.token ?? "",
+        output.amount ?? "",
+        output.recipient ?? "",
+        output.chainId ?? "",
+      ].join(":"),
+    )
+    .join("|");
+}
+
+function serializePermitted(permitted: Array<{ token: string | null; amount: string | null }>): string {
+  return permitted.map((entry) => [entry.token ?? "", entry.amount ?? ""].join(":")).join("|");
+}
+
+function deriveOrderFingerprint(order: NormalizedOrder): string {
+  return [
+    order.owner ?? "",
+    order.signature ?? "",
+    order.nonce ?? "",
+    order.deadline ?? "",
+    String(order.deadlineEpochMs ?? ""),
+    order.status,
+    order.createdAt ?? "",
+    order.updatedAt ?? "",
+    serializePermitted(order.permitted),
+    serializeOutputs(order.outputs),
+  ].join("::");
+}
+
+function deriveChangedFields(previous: NormalizedOrder, next: NormalizedOrder): string[] {
+  const changedFields: string[] = [];
+
+  if (previous.deadline !== next.deadline || previous.deadlineEpochMs !== next.deadlineEpochMs) {
+    changedFields.push("deadline");
+  }
+
+  if (previous.status !== next.status) {
+    changedFields.push("status");
+  }
+
+  if (previous.updatedAt !== next.updatedAt) {
+    changedFields.push("updatedAt");
+  }
+
+  if (serializePermitted(previous.permitted) !== serializePermitted(next.permitted)) {
+    changedFields.push("permitted");
+  }
+
+  if (serializeOutputs(previous.outputs) !== serializeOutputs(next.outputs)) {
+    changedFields.push("outputs");
+  }
+
+  if (previous.requestedAmountScore !== next.requestedAmountScore) {
+    changedFields.push("depth");
+  }
+
+  if (previous.recipients.join("|") !== next.recipients.join("|")) {
+    changedFields.push("recipients");
+  }
+
+  return changedFields;
+}
+
 export function normalizeOrders(rawOrders: ApiOrder[]): NormalizedOrder[] {
   return rawOrders.map((raw, index) => {
     const permit = parsePermit(raw);
@@ -171,6 +348,9 @@ export function normalizeOrders(rawOrders: ApiOrder[]): NormalizedOrder[] {
     const requestedAmountScore = outputs.reduce((total, output) => {
       return total + output.amountNormalizedScore;
     }, 0n);
+    const ageSeconds = deriveAgeSeconds(createdAt, updatedAt);
+    const status = deriveStatus(permit.deadline);
+    const fillability = deriveFillability(outputs, status, permit.deadline, ageSeconds, requestedAmountScore);
 
     const destinationChains = Array.from(
       new Set(outputs.map((output) => output.chainId).filter((value): value is number => value !== null)),
@@ -191,7 +371,7 @@ export function normalizeOrders(rawOrders: ApiOrder[]): NormalizedOrder[] {
       nonce: permit.nonce,
       deadline: permit.deadline,
       deadlineEpochMs: toEpochMs(permit.deadline),
-      status: deriveStatus(permit.deadline),
+      status,
       outputs,
       permitted: permit.permitted,
       destinationChains,
@@ -202,6 +382,12 @@ export function normalizeOrders(rawOrders: ApiOrder[]): NormalizedOrder[] {
       outputCount: outputs.length,
       requestedAmountScore,
       requestedAmountDisplay: summarizeRequested(outputs),
+      ageSeconds,
+      fillabilityScore: fillability.fillabilityScore,
+      fillabilityTier: fillability.fillabilityTier,
+      urgencyFlags: fillability.urgencyFlags,
+      changeState: "unchanged",
+      changedFields: [],
       searchIndex: JSON.stringify(raw).toLowerCase(),
       raw,
     };
@@ -245,7 +431,7 @@ export function buildOrderBuckets(orders: NormalizedOrder[]): OrderBucket[] {
   }
 
   return [...buckets.entries()]
-    .map(([key, bucket]) => ({
+    .map<OrderBucket>(([key, bucket]) => ({
       key,
       chainId: bucket.chainId,
       chainLabel: formatChainLabel(bucket.chainId),
@@ -256,6 +442,9 @@ export function buildOrderBuckets(orders: NormalizedOrder[]): OrderBucket[] {
       cumulativeRequested: bucket.cumulativeRequested,
       cumulativeRequestedScore: bucket.cumulativeRequestedScore,
       cumulativeRequestedDisplay: formatTokenAmount(bucket.cumulativeRequested.toString(), bucket.token),
+      deltaOrderCount: 0,
+      deltaRequestedScore: 0n,
+      changeState: "unchanged",
     }))
     .sort((left, right) => {
       if (left.cumulativeRequestedScore === right.cumulativeRequestedScore) {
@@ -264,4 +453,119 @@ export function buildOrderBuckets(orders: NormalizedOrder[]): OrderBucket[] {
 
       return left.cumulativeRequestedScore > right.cumulativeRequestedScore ? -1 : 1;
     });
+}
+
+export function annotateOrderChanges(
+  previousOrders: NormalizedOrder[],
+  nextOrders: NormalizedOrder[],
+  hasBaseline: boolean,
+): { orders: NormalizedOrder[]; summary: OrderChangeSummary } {
+  if (!hasBaseline) {
+    return {
+      orders: nextOrders.map<NormalizedOrder>((order) => ({
+        ...order,
+        changeState: "unchanged",
+        changedFields: [],
+      })),
+      summary: {
+        newOrders: 0,
+        updatedOrders: 0,
+        unchangedOrders: nextOrders.length,
+        goneOrders: 0,
+      },
+    };
+  }
+
+  const previousById = new Map(previousOrders.map((order) => [order.id, order]));
+  const seenPreviousIds = new Set<string>();
+  const summary: OrderChangeSummary = {
+    newOrders: 0,
+    updatedOrders: 0,
+    unchangedOrders: 0,
+    goneOrders: 0,
+  };
+
+  const orders = nextOrders.map<NormalizedOrder>((order) => {
+    const previousOrder = previousById.get(order.id);
+
+    if (!previousOrder) {
+      const changeState: NormalizedOrder["changeState"] = "new";
+      summary.newOrders += 1;
+      return {
+        ...order,
+        changeState,
+        changedFields: ["arrival"],
+      };
+    }
+
+    seenPreviousIds.add(order.id);
+    if (deriveOrderFingerprint(previousOrder) === deriveOrderFingerprint(order)) {
+      const changeState: NormalizedOrder["changeState"] = "unchanged";
+      summary.unchangedOrders += 1;
+      return {
+        ...order,
+        changeState,
+        changedFields: [],
+      };
+    }
+
+    const changeState: NormalizedOrder["changeState"] = "updated";
+    summary.updatedOrders += 1;
+    return {
+      ...order,
+      changeState,
+      changedFields: deriveChangedFields(previousOrder, order),
+    };
+  });
+
+  summary.goneOrders = previousOrders.reduce((count, order) => count + (seenPreviousIds.has(order.id) ? 0 : 1), 0);
+
+  return { orders, summary };
+}
+
+export function annotateBucketChanges(
+  previousBuckets: OrderBucket[],
+  nextBuckets: OrderBucket[],
+  hasBaseline: boolean,
+): OrderBucket[] {
+  if (!hasBaseline) {
+    return nextBuckets.map<OrderBucket>((bucket) => ({
+      ...bucket,
+      deltaOrderCount: 0,
+      deltaRequestedScore: 0n,
+      changeState: "unchanged",
+    }));
+  }
+
+  const previousByKey = new Map(previousBuckets.map((bucket) => [bucket.key, bucket]));
+
+  return nextBuckets.map<OrderBucket>((bucket) => {
+    const previousBucket = previousByKey.get(bucket.key);
+
+    if (!previousBucket) {
+      const changeState: OrderBucket["changeState"] = "new";
+      return {
+        ...bucket,
+        deltaOrderCount: bucket.orderCount,
+        deltaRequestedScore: bucket.cumulativeRequestedScore,
+        changeState,
+      };
+    }
+
+    const deltaOrderCount = bucket.orderCount - previousBucket.orderCount;
+    const deltaRequestedScore = bucket.cumulativeRequestedScore - previousBucket.cumulativeRequestedScore;
+    const changeState: OrderBucket["changeState"] =
+      deltaOrderCount > 0 || deltaRequestedScore > 0n
+        ? "expanded"
+        : deltaOrderCount < 0 || deltaRequestedScore < 0n
+          ? "reduced"
+          : "unchanged";
+
+    return {
+      ...bucket,
+      deltaOrderCount,
+      deltaRequestedScore,
+      changeState,
+    };
+  });
 }
